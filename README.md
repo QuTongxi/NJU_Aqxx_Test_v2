@@ -13,6 +13,7 @@
 安装playwright库：
 ```bash
 pip install playwright -i https://pypi.tuna.tsinghua.edu.cn/simple
+playwright install
 ```
 
 **进入脚本所在目录**，执行脚本，脚本启动后在弹出的浏览器界面输入统一身份认证账号，密码，验证码，登录aqxx.nju.edu.cn，然后**什么都不要做**，千万不要点击浏览器上任何内容！千万不要点击任何内容！千万不要点击任何内容！
