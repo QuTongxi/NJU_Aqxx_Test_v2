@@ -186,7 +186,7 @@ with sync_playwright() as p:
                 my_bank = json.load(f)
         else:
             my_bank = {}
-        for i in range(75):
+        while True:
             ques = extract_questions(page)
             opts = parse_options(page)
             chosen = solve_ques(ques, opts, my_bank)
@@ -195,10 +195,10 @@ with sync_playwright() as p:
                 radio = page.locator(f'input[value="{c}"]').first
                 radio.wait_for(state="visible")
                 radio.click()   
-            
-            if i == 74:
+            try:
+                page.get_by_text("下一题").click(timeout=1000)
+            except:
                 break
-            page.get_by_text("下一题").click()
         
         page.get_by_role("button", name="提 交").click()
         page.get_by_role("button", name="确 定").click()
