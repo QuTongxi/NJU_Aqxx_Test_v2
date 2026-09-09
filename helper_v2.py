@@ -1,6 +1,13 @@
 import time, json, os, sys
 import argparse
+import logging
+import re
 from playwright.sync_api import sync_playwright
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 URL = "https://aqxx.nju.edu.cn/"
 WRONG_URL = "https://aqxx.nju.edu.cn/api/jeecg-boot/jcedutec/exam/unCorrect?_t={t}&id={exam_id}&type={tp}"
@@ -10,11 +17,82 @@ parser.add_argument("--mode", type=int, default=2, help="2: 模拟考试模式, 
 parser.add_argument("--bank", type=str, default="bank.json", help="题库文件路径")
 parser.add_argument("--runs", type=int, default=1, help="重复运行次数（仅模拟考试模式有效）")
 parser.add_argument("--debug", action="store_true", help="开启调试模式")
+parser.add_argument("--llm", action="store_true", help="题库未命中时使用 OpenAI 选择答案")
+parser.add_argument("--llm-config", help="LLM 配置 JSON 文件路径（支持 baseURL、apiKey、model）")
+parser.add_argument("--openai-model", help="OpenAI 模型名称")
+parser.add_argument("--openai-api-key", help="OpenAI API Key（也可使用 OPENAI_API_KEY 环境变量）")
+parser.add_argument("--openai-base-url", help="可选的 OpenAI API Base URL")
+parser.add_argument("--llm-timeout", type=float, default=30, help="单次模型请求超时秒数，默认 30")
+parser.add_argument("--llm-retries", type=int, default=1, help="模型请求失败后的重试次数，默认 1")
+parser.add_argument("--log-file", default="helper_v2.log", help="日志文件路径，默认 helper_v2.log")
 args = parser.parse_args()
+
+logging.basicConfig(
+    level=logging.DEBUG if args.debug else logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[logging.FileHandler(args.log_file, encoding="utf-8"), logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(__name__)
 
 exam_id = None
 unknown_questions = {}
 DEBUG = args.debug
+
+
+def load_llm_settings():
+    """读取本机 LLM 配置；命令行参数优先于配置，配置优先于环境变量。"""
+    settings = {}
+    config_path = args.llm_config or os.getenv("LLM_CONFIG")
+    if config_path:
+        try:
+            with open(config_path, "r", encoding="utf-8") as file:
+                settings = json.load(file)
+            if not isinstance(settings, dict):
+                raise ValueError("配置根节点必须是 JSON 对象")
+        except Exception as exc:
+            print(f"⚠️ 无法读取 LLM 配置文件 {config_path}: {exc}")
+            logger.exception("无法读取 LLM 配置文件: %s", config_path)
+            settings = {}
+
+    return {
+        "api_key": args.openai_api_key or settings.get("apiKey") or os.getenv("OPENAI_API_KEY"),
+        "base_url": args.openai_base_url or settings.get("baseURL") or os.getenv("OPENAI_BASE_URL"),
+        "model": args.openai_model or settings.get("model") or "gpt-5.6-terra",
+    }
+
+
+llm_settings = load_llm_settings()
+
+
+def build_llm_client():
+    """只在用户显式启用 --llm 时初始化，避免无意调用外部模型。"""
+    if not args.llm:
+        logger.info("LLM 兜底未启用")
+        return None
+    if not llm_settings["api_key"]:
+        print("⚠️ 未找到 OPENAI_API_KEY，题库未命中时将回退选择 A")
+        logger.warning("LLM 已启用但未提供 API Key；不会发起模型请求")
+        return None
+    if OpenAI is None:
+        print("⚠️ 未安装 openai 包，请先执行: python -m pip install openai")
+        logger.error("未安装 openai Python 包")
+        return None
+    kwargs = {
+        "api_key": llm_settings["api_key"],
+        "timeout": args.llm_timeout,
+        "max_retries": args.llm_retries,
+    }
+    if llm_settings["base_url"]:
+        kwargs["base_url"] = llm_settings["base_url"]
+    logger.info(
+        "初始化 LLM 客户端: model=%s, base_url=%s, timeout=%.1fs, retries=%d",
+        llm_settings["model"], llm_settings["base_url"] or "OpenAI 默认地址",
+        args.llm_timeout, args.llm_retries,
+    )
+    return OpenAI(**kwargs)
+
+
+llm_client = build_llm_client()
 
 def debug(func):
     def wrapper(*args, **kwargs):
@@ -37,11 +115,78 @@ def solve_ques(ques, opts, my_bank):
         for key, text in opts.items():
             if text and text.strip() in [t.strip() for t in correct_texts]:
                 chosen.append(key[-1].upper())
+        if chosen:
+            logger.info(
+                "题库命中: type=%s, answer=%s, question=%r",
+                ques["type"], ",".join(chosen), ques["text"][:120],
+            )
+        else:
+            logger.warning(
+                "题库命中但当前选项未匹配，改用 LLM 兜底: question=%r",
+                ques["text"][:120],
+            )
     
     if not chosen:
-        unknown_questions[ques["text"]] = [opts['A']]
-        chosen = ['A']
+        llm_chosen = solve_with_llm(ques, opts)
+        chosen = llm_chosen or ['A']
+        # 仅缓存模型确实给出的答案。提交后，答对的会写入题库；答错的会被错题接口的正确答案覆盖。
+        if llm_chosen:
+            unknown_questions[ques["text"]] = [opts[c] for c in llm_chosen if c in opts]
+            logger.info("暂存模型答案，等待考试结果确认后写入题库: %r", ques["text"][:80])
     return chosen
+
+
+@debug
+def solve_with_llm(ques, opts):
+    """请求模型返回选项字母；无效响应或 API 错误时返回空列表。"""
+    if llm_client is None:
+        logger.info("跳过 LLM：客户端不可用；题目摘要=%r", ques["text"][:80])
+        return []
+
+    option_text = "\n".join(f"{key}. {value}" for key, value in opts.items())
+    prompt = f"""你正在回答一题实验室安全知识题。请根据题干和选项判断正确答案。
+题型：{ques['type']}
+题干：{ques['text']}
+选项：
+{option_text}
+
+只输出答案字母：单选题或判断题输出一个字母；多选题输出以英文逗号分隔的字母，例如 A,C,D。不要输出解释或其他文字。"""
+    try:
+        started_at = time.monotonic()
+        logger.info(
+            "开始 LLM 请求: model=%s, type=%s, options=%s, question=%r",
+            llm_settings["model"], ques["type"], list(opts.keys()), ques["text"][:120],
+        )
+        response = llm_client.responses.create(
+            model=llm_settings["model"],
+            input=prompt,
+            store=False,
+        )
+        answer = response.output_text.upper()
+        logger.info(
+            "LLM 请求完成: elapsed=%.2fs, response_id=%s, raw_answer=%r",
+            time.monotonic() - started_at, getattr(response, "id", "unknown"), answer[:100],
+        )
+        valid_letters = set(opts.keys())
+        # 只接受独立的选项字母，避免把 "Answer" 等解释文字误当作答案。
+        letters = re.findall(r"(?<![A-Z])[A-Z](?![A-Z])", answer)
+        selected = []
+        for letter in letters:
+            if letter in valid_letters and letter not in selected:
+                selected.append(letter)
+
+        if ques["type"] in ("单选题", "判断题"):
+            selected = selected[:1]
+        if selected:
+            print(f"🤖 题库未命中，模型选择: {','.join(selected)}")
+            logger.info("LLM 解析答案成功: %s", selected)
+            return selected
+        print(f"⚠️ 模型返回无效答案: {answer!r}")
+        logger.warning("LLM 返回中未解析出有效选项")
+    except Exception as exc:
+        print(f"⚠️ OpenAI 请求失败，将回退选择 A: {exc}")
+        logger.exception("LLM 请求失败（%.2fs 后）", time.monotonic() - started_at)
+    return []
 
 def correct_and_update_bank(wrong_questions, bank_file):
     global unknown_questions
@@ -53,9 +198,14 @@ def correct_and_update_bank(wrong_questions, bank_file):
     else:
         my_bank = {}
         
+    bank_changed = False
+    confirmed_llm_entries = 0
     for k,v in unknown_questions.items():
         if k not in my_bank:
-            my_bank[k] = v    
+            my_bank[k] = v
+            bank_changed = True
+            confirmed_llm_entries += 1
+            logger.info("模型答案已确认正确，写入题库: %r", k[:80])
         
     new_entries = 0
     for q in wrong_questions:
@@ -78,11 +228,13 @@ def correct_and_update_bank(wrong_questions, bank_file):
         if stem and correct_texts:
             my_bank[stem] = correct_texts
             new_entries += 1
+            bank_changed = True
+            logger.info("模型答案不正确，已用错题接口答案更新题库: %r", stem[:80])
 
-    if new_entries > 0:
+    if bank_changed:
         with open(bank_file, "w", encoding="utf-8") as f:
             json.dump(my_bank, f, ensure_ascii=False, indent=2)
-        print(f"📚 题库已更新，新增 {new_entries} 道题")
+        print(f"📚 题库已更新：模型确认 {confirmed_llm_entries} 道，错题修正 {new_entries} 道")
     else:
         print("📚 没有新错题需要更新题库")
 

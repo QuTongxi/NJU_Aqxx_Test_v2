@@ -1,0 +1,5 @@
+{
+  "baseURL": "https://api.openai.com/v1",
+  "apiKey": "replace-with-your-openai-api-key",
+  "model": "gpt-5.6-terra"
+}
