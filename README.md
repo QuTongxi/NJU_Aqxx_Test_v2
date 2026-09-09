@@ -1,4 +1,4 @@
-# # 🏫 南京大学计算机实验室安全测试全自动脚本 v2
+# 🏫 南京大学计算机实验室安全测试全自动脚本 v2
 
 ## 功能
 利用python脚本，在手动填充cookies，token等信息后，实现自动的网上答题(aqxx.nju.edu.cn)功能。
@@ -35,12 +35,12 @@ python helper_v2.py --bank bank.json --mode 1
 
 请将 API Key 保存在环境变量中，不要写进代码或提交到仓库：
 
-```powershell
+```bash
 $env:OPENAI_API_KEY = "你的_API_Key"
 python helper_v2.py --bank bank.json --runs 1 --mode 2 --llm --openai-model gpt-5.6-terra
 ```
 
-也支持通过配置文件使用 OpenAI 官方 API。复制 `llm_config.example.json` 为本机的 `llm_config.json`，将 `apiKey` 换成你的 OpenAI API Key；该文件已被 `.gitignore` 忽略。示例使用 OpenAI 官方 API 和 `gpt-5.6-terra` 模型：
+也支持通过配置文件使用 OpenAI 官方 API。复制 `llm_config.example.json` 为本机的 `llm_config.json`，将 `apiKey` 换成你的 OpenAI API Key。示例使用 OpenAI 官方 API 和 `gpt-5.6-terra` 模型：
 
 ```json
 {
@@ -52,7 +52,7 @@ python helper_v2.py --bank bank.json --runs 1 --mode 2 --llm --openai-model gpt-
 
 运行时显式指定该文件：
 
-```powershell
+```bash
 python helper_v2.py --bank bank.json --mode 2 --runs 1 --llm --llm-config llm_config.json
 ```
 
@@ -60,7 +60,7 @@ python helper_v2.py --bank bank.json --mode 2 --runs 1 --llm --llm-config llm_co
 
 模型回答的未知题会等待本次考试结果确认：答对后自动写入题库；答错后会由错题接口返回的正确答案覆盖。模型不可用时回退的 `A` 不会写入题库。
 
-也可直接传入 Key（不建议，因为命令历史可能会保留它）：
+也可直接传入 Key：
 
 ```bash
 python helper_v2.py --mode 1 --llm --openai-api-key "你的_API_Key"
