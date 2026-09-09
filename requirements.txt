@@ -1,0 +1,2 @@
+playwright>=1.62.0
+openai>=1.109.1
